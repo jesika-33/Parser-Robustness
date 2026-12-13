@@ -1,0 +1,2 @@
+dataset,image_id,glyph_tier,layout_tier,layout_perturbation,layout_strength,s5_input_path,reason
+SROIE,X51005230648,medium,medium,line_compression,0.05,C:\Projects\DeepL\S5_glyph_then_layout\S5_glyph_then_layout\tier_med_glyph_med_layout\SROIE\line_compression_0.05\test_X51005230648_perturbed.png,Could not decode C:\Projects\DeepL\S5_glyph_then_layout\S5_glyph_then_layout\tier_med_glyph_med_layout\SROIE\line_compression_0.05\test_X51005230648_perturbed.png
