@@ -9,12 +9,17 @@ import multiprocessing as mp
 import os
 import shutil
 import statistics
+import sys
 import zipfile
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
 import cv2
 import numpy as np
+
+_S2_DIR = Path(__file__).resolve().parent.parent / "S2-Visual-Perturbation"
+if _S2_DIR.is_dir() and str(_S2_DIR) not in sys.path:
+    sys.path.insert(0, str(_S2_DIR))
 
 from fsim_utils import compute_psnr, compute_ssim, make_fsim_scorer
 from visual_perturbations import (
@@ -330,7 +335,7 @@ def main() -> None:
         "layout_image_count": sum(layout_counts.values()),
         "composite_images": expected_rows,
         "metric_reference": "original clean image",
-        "metric_implementation": "fsim_utils.py (PSNR uses max_p=4095; SSIM/FSIM use configured caps)",
+        "metric_implementation": "fsim_utils.py (8-bit max_p=255 PSNR/SSIM; signed-Scharr phase-congruency FSIM with configured caps)",
     }
     (output_root / "run_metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     print(f"Completed {expected_rows} S4 images and metric rows in {output_root}")

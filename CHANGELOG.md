@@ -33,15 +33,26 @@
 
 ---
 
-## Remaining Open Items (Not Yet on `main` / Action Required)
+### 4. Combined Scenarios (S4–S7), S5 Upload, S1 Re-sync & SROIE Reading-Order Fix (2026-12-13 Update)
+- **`S1-Layout_Perturbation/make_perturbations.py`**
+  - Re-applied our 3 fixes that were accidentally overwritten by web-upload commit `027d4bc` (optional `torch`/`piq`, `unified_metrics.py` hook, and `np.array_equal` check **before** `cv2.imwrite()`).
+- **`S4-Layout-Visual/run_s4_layout_visual.py`, `S6-Glyph-Visual/run_s6_glyph_visual.py`, `S7-Glyph-Layout-Visual/run_s7_glyph_layout_visual.py`**
+  - Added `../S2-Visual-Perturbation` to `sys.path` so `fsim_utils` and `visual_perturbations` import cleanly when run directly from their repository subfolders.
+  - Updated hardcoded `"metric_implementation"` metadata string from `"PSNR uses max_p=4095"` to reflect the fixed 8-bit `max_p=255` PSNR/SSIM and signed-Scharr phase-congruency FSIM.
+- **`S5-Glyph-Layout/` *(new)***
+  - Added `run_s5_layout_on_glyph.py`, `compute_s5_fsim.py` (hooked to `unified_metrics.py` as default backend with `../S1-Layout_Perturbation` on `sys.path`), and complete `s5_overall_summary.csv` (all 18 cells, 2,949 images including all 347 SROIE medium line-compression images).
+- **`evaluation/run_benchmark_v10.py` *(new)***
+  - Added the PP-OCR / GLM-OCR evaluation runner and fixed `read_gt()` so **SROIE** is grouped into visual reading-order lines (`_lines_from_words`) when `GT_ORDER=reading` (previously SROIE ignored `GT_ORDER` and remained in raw `box/*.txt` annotation order).
 
-1. **Uncommitted scripts to push to `main`:**
-   - Combined-scenario generation scripts (**S4–S7**)
-   - **PP-OCR**, **GLM-OCR**, and reading-order **Tesseract** evaluation/scoring scripts
-2. **Runtime re-execution (no OCR re-run needed for metric fix):**
-   - Smoke-test patched scripts in the ML Python environment (`numpy`, `opencv-python`, `scikit-image`, `scipy`).
-   - Run `python recompute_all_metrics.py --clean-dir <clean> --perturbed-dir <out> --out-csv <metrics.csv> --summary-csv <summary.csv>` across existing S1–S7 outputs to regenerate Tables 10, 11 (including missing S5 SDs), and 25 on a unified 8-bit scale, and check `pixel_identical` counts on S5/S7 SROIE outputs (`S5 L2 LC n=486` vs. `S7 L2 LC n=145`).
-3. **Pending parser & report items:**
-   - Populate **Table 8** Tesseract reading-order clean baseline + GLM-OCR full-497 reading-order clean baseline (and capped clean CER).
-   - Export missing GLM-OCR `S7 ΔBOW`, `S4–S6 ΔWER_cap`, `S4 ΔCER_med`, and dataset-stratified (CORD/FUNSD/SROIE) parser tables; optionally rescore Table 12 (S1–S3) in reading order.
-   - Apply Overleaf report fixes: Table 9 PP-OCR SROIE/FUNSD column swap, Section 4.4.2 typo (`5.20/3.06` BD Blur L3), Table 6 right-margin overflow, broken `Table ??` refs, `DDA4220` → `DDA4020`, Figs. 8–11 placeholders, and remaining `[TEAM NOTE]` blocks.
+---
+
+## Remaining Open Items (Action Required)
+
+1. **Unified image-metric recomputation (no OCR re-run needed):**
+   - Run `python recompute_all_metrics.py` across existing S1–S7 outputs to replace the historical `max_p=4095` S2/S4/S6/S7 tables with unified 8-bit metrics.
+2. **S7 Medium Line Compression (`n = 145`):**
+   - Root cause verified: `S5_glyph_then_layout` and `S5_glyph_then_layout.zip` contain all 347 intact SROIE medium LC PNGs; the S7 run only received 7 files (with #7 `test_X51005230648_perturbed.png` truncated during extraction). Either re-run that single S7 slice from the full 347-image folder or document the truncated transfer in the report.
+3. **Parser & report items:**
+   - Re-run GLM-OCR S1–S3 without `PER_DATASET=100` (resumable from `preds_glmocr.jsonl` — only the remaining 247 SROIE images need inference).
+   - Optionally rescore saved `preds_ppocr.jsonl` / `preds_glmocr.jsonl` with `SCORE_ONLY=1` using the fixed `evaluation/run_benchmark_v10.py` for SROIE reading-order parity with Tesseract.
+   - Update report Tables 9–11 to unified 8-bit image metrics and reading-order S1–S3 OCR scores, remove undefined extra columns (`ΔBOW`, Tesseract `ΔRO*`/`Δτ*`/`Δcov`) per team guidelines, resolve broken `Table ??` refs and `[TEAM NOTE]` blocks, and fill Appendix B.4 Figs. 8–11.

@@ -41,7 +41,10 @@ import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None
 try:
     from piq import fsim
 except ImportError:
@@ -49,6 +52,22 @@ except ImportError:
 
 import cv2
 import numpy as np
+
+# Prefer the repository's unified 8-bit metrics module (shared across S1-S7)
+# so PSNR/SSIM/FSIM match S2-S7 identically; fall back to skimage/piq if standalone.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+try:
+    from unified_metrics import (
+        compute_fsim as _unified_fsim,
+        compute_psnr as _unified_psnr,
+        compute_ssim as _unified_ssim,
+    )
+    _USE_UNIFIED_METRICS = True
+except ImportError:
+    _USE_UNIFIED_METRICS = False
+    _unified_psnr = _unified_ssim = _unified_fsim = None
 try:
     from skimage.metrics import peak_signal_noise_ratio as psnr_fn
     from skimage.metrics import structural_similarity as ssim_fn
@@ -738,21 +757,23 @@ def write_csv(path: Path, rows: list[dict], fieldnames: list[str]) -> None:
 
 
 def compute_fsim_gpu(gray_a: np.ndarray, gray_b: np.ndarray) -> float:
-    """FSIM using piq, with automatic GPU acceleration if available."""
-    if fsim is None:
-        raise ImportError("piq is not installed; skipping FSIM")
+    """Compute FSIM via unified_metrics (preferred) or piq fallback."""
+    if _USE_UNIFIED_METRICS:
+        return float(_unified_fsim(gray_a, gray_b))
+    if fsim is None or torch is None:
+        raise ImportError("unified_metrics and piq/torch are unavailable; skipping FSIM")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
+
     # piq expects shape (B, C, H, W) and data_range=1.0
     a = torch.from_numpy(gray_a).float().unsqueeze(0).unsqueeze(0) / 255.0
     b = torch.from_numpy(gray_b).float().unsqueeze(0).unsqueeze(0) / 255.0
-    
+
     a = a.to(device)
     b = b.to(device)
-    
+
     with torch.no_grad():
         score = fsim(a, b, data_range=1.0, chromatic=False)
-    
+
     return score.item()
 
 
@@ -784,8 +805,8 @@ def main():
     args = ap.parse_args()
 
     fsim_set = _parse_strengths(args.fsim_strengths)
-    if fsim_set and fsim is None:
-        print("[warn] piq is not installed: FSIM will be skipped. "
+    if fsim_set and not _USE_UNIFIED_METRICS and (fsim is None or torch is None):
+        print("[warn] Neither unified_metrics nor piq/torch is available: FSIM will be skipped. "
               "PSNR/SSIM are still computed for every row.")
         fsim_set = set()
     elif not fsim_set:
@@ -896,11 +917,6 @@ def main():
                     counts[(pert, meta.get("reason", "unknown"))] += 1
                     continue
 
-                out_dir = args.out / args.dataset / pert / tag
-                out_dir.mkdir(parents=True, exist_ok=True)
-                out_path = out_dir / f"{image_id}.png"
-                cv2.imwrite(str(out_path), out)
-
                 out_gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
                 if np.array_equal(gray, out_gray):
                     skipped.append({
@@ -912,14 +928,23 @@ def main():
                     counts[(pert, "identical_post_write")] += 1
                     continue
 
-                p = psnr_fn(gray, out_gray, data_range=255)
-                s = ssim_fn(gray, out_gray, data_range=255)
+                out_dir = args.out / args.dataset / pert / tag
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / f"{image_id}.png"
+                cv2.imwrite(str(out_path), out)
+
+                if _USE_UNIFIED_METRICS:
+                    p = _unified_psnr(clean, out)
+                    s = _unified_ssim(clean, out)
+                else:
+                    p = psnr_fn(gray, out_gray, data_range=255)
+                    s = ssim_fn(gray, out_gray, data_range=255)
 
                 f_val = ""
                 if tag in fsim_set:
                     t0 = time.perf_counter()
                     try:
-                        f_val = f"{compute_fsim_gpu(gray, out_gray):.6f}"
+                        f_val = f"{(_unified_fsim(clean, out) if _USE_UNIFIED_METRICS else compute_fsim_gpu(gray, out_gray)):.6f}"
                     except Exception as e:
                         print(f"\n[warn] FSIM failed for "
                               f"{image_id} {pert} {tag}: {e}")
