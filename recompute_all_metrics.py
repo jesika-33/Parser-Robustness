@@ -70,11 +70,25 @@ def pairs_from_manifest(manifest_path: Path) -> list[dict]:
     return pairs
 
 
+def _normalize_stem(stem: str) -> str:
+    """Normalize S3/S5/S6/S7 stems like 'test_<id>_perturbed' back to '<id>'."""
+    s = stem
+    if s.endswith("_perturbed"):
+        s = s[:-len("_perturbed")]
+    for prefix in ("test_", "testing_data_", "train_", "val_"):
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+    return s
+
+
 def pairs_from_dirs(clean_dir: Path, perturbed_dir: Path) -> list[dict]:
     clean_by_stem: dict[str, Path] = {}
+    clean_by_norm: dict[str, Path] = {}
     for p in sorted(clean_dir.rglob("*")):
         if p.is_file() and p.suffix.lower() in IMG_EXTS:
             clean_by_stem[p.stem] = p
+            clean_by_norm[_normalize_stem(p.stem)] = p
 
     pairs = []
     for p in sorted(perturbed_dir.rglob("*")):
@@ -82,11 +96,11 @@ def pairs_from_dirs(clean_dir: Path, perturbed_dir: Path) -> list[dict]:
             continue
         if p.parent.name.lower() == "clean":
             continue
-        clean_p = clean_by_stem.get(p.stem)
-        if clean_p is None:
-            # Handle S3 naming like test_<id>_perturbed or <id>_perturbed
-            stem = p.stem.replace("_perturbed", "")
-            clean_p = clean_by_stem.get(stem)
+        clean_p = (
+            clean_by_stem.get(p.stem)
+            or clean_by_stem.get(_normalize_stem(p.stem))
+            or clean_by_norm.get(_normalize_stem(p.stem))
+        )
         if clean_p is None:
             continue
         rel_parent = str(p.parent.relative_to(perturbed_dir)).replace("\\", "/")

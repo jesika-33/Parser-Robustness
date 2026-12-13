@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-Uniform layout perturbations for parser-robustness benchmarking.
+S1 Layout Perturbations (v2 — layout-adaptive / paragraph-normalized)
+for parser-robustness benchmarking.
 
 Perturbations (relative strengths, identical for every dataset):
   block_displacement : shift one text region by up to k * page_width
-  line_compression   : shrink every inter-line gap to (1 - k) * original gap
+  line_compression   : compress inter-line gaps locally within each paragraph
 
 Region / line source (--regions auto|annotations|heuristics):
-  annotations : CORD valid_line/group_id, FUNSD form/word boxes
+  annotations : CORD valid_line/group_id, FUNSD form/word boxes, SROIE box/*.txt
   heuristics  : Otsu ink mask + morphology + row projection
-  auto        : annotations if the JSON is found, else heuristics
+  auto        : annotations if found, else heuristics
 
 Design notes
 ------------
@@ -41,18 +42,17 @@ import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
+try:
+    import torch
+except ImportError:
+    torch = None
+try:
+    from piq import fsim
+except ImportError:
+    fsim = None
 
 import cv2
 import numpy as np
-from skimage.metrics import peak_signal_noise_ratio as psnr_fn
-from skimage.metrics import structural_similarity as ssim_fn
-
-try:
-    import torch
-    from piq import fsim as _piq_fsim
-except Exception:  # pragma: no cover
-    torch = None
-    _piq_fsim = None
 
 # Prefer repo-wide unified 8-bit metrics (PSNR/SSIM data_range=255 + signed-Scharr FSIM)
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -67,6 +67,36 @@ try:
     _HAS_UNIFIED_METRICS = True
 except Exception:  # pragma: no cover
     _HAS_UNIFIED_METRICS = False
+try:
+    from skimage.metrics import peak_signal_noise_ratio as psnr_fn
+    from skimage.metrics import structural_similarity as ssim_fn
+except ImportError:
+    def psnr_fn(im_true: np.ndarray, im_test: np.ndarray,
+                data_range: float = 255.0) -> float:
+        diff = im_true.astype(np.float64) - im_test.astype(np.float64)
+        mse = float(np.mean(diff * diff))
+        if mse == 0.0:
+            return float("inf")
+        return float(10.0 * np.log10((data_range ** 2) / mse))
+
+    def ssim_fn(im1: np.ndarray, im2: np.ndarray,
+                data_range: float = 255.0, win_size: int = 7) -> float:
+        x = im1.astype(np.float64)
+        y = im2.astype(np.float64)
+        k1, k2 = 0.01, 0.03
+        c1 = (k1 * data_range) ** 2
+        c2 = (k2 * data_range) ** 2
+        mu_x = cv2.blur(x, (win_size, win_size))
+        mu_y = cv2.blur(y, (win_size, win_size))
+        mu_x2 = mu_x * mu_x
+        mu_y2 = mu_y * mu_y
+        mu_xy = mu_x * mu_y
+        sigma_x2 = np.maximum(0.0, cv2.blur(x * x, (win_size, win_size)) - mu_x2)
+        sigma_y2 = np.maximum(0.0, cv2.blur(y * y, (win_size, win_size)) - mu_y2)
+        sigma_xy = cv2.blur(x * y, (win_size, win_size)) - mu_xy
+        num = (2.0 * mu_xy + c1) * (2.0 * sigma_xy + c2)
+        den = (mu_x2 + mu_y2 + c1) * (sigma_x2 + sigma_y2 + c2)
+        return float(np.mean(num / den))
 
 # ---------------------------------------------------------------- config
 PERTURBATIONS = {
@@ -79,8 +109,10 @@ PERTURBATIONS = {
 
 DATASET_GLOBS = {
     "FUNSD": ["testing_data/images/*.png", "testing_data/images/*.jpg", "images/*.png"],
-    "CORD":  ["test/image/*.png", "test/images/*.png", "test/image/*.jpg", "image/*.png"],
-    "SROIE": ["test/images/*.jpg", "test/images/*.png", "images/*.jpg", "images/*.png", "*/*.jpg"],
+    "CORD":  ["test/image/*.png", "CORD/test/image/*.png", "test/images/*.png",
+              "test/image/*.jpg", "image/*.png"],
+    "SROIE": ["test/img/*.jpg", "test/img/*.png", "test/images/*.jpg",
+              "test/images/*.png", "images/*.jpg", "images/*.png", "*/*.jpg"],
 }
 
 MANIFEST_FIELDS = [
@@ -138,7 +170,50 @@ def estimate_bg(bgr: np.ndarray, strategy: str = "border") -> np.ndarray:
         vals = ring[:, c].astype(np.int32)
         counts = np.bincount(vals, minlength=256)
         mode.append(int(counts.argmax()))
-    return np.array(mode, dtype=np.uint8)
+    bg = np.array(mode, dtype=np.uint8)
+
+    # Guard against black/dark scanner borders on light scanned pages:
+    # if the 2 px border ring is dark while the page interior is light,
+    # fall back to the non-ink median.
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    if float(np.mean(bg)) < 80.0 and float(np.median(gray)) > 150.0:
+        ink = otsu_ink(gray) > 0
+        bg_pixels = bgr[~ink]
+        if bg_pixels.size > 0:
+            return np.median(bg_pixels, axis=0).astype(np.uint8)
+
+    return bg
+
+
+def estimate_local_bg(bgr: np.ndarray, x0: int, y0: int, x1: int, y1: int,
+                      fallback_bg: np.ndarray, ink: np.ndarray | None = None,
+                      pad: int = 4) -> np.ndarray:
+    """Estimate local paper background around a specific box (x0, y0, x1, y1).
+
+    Samples a `pad`-pixel border ring around the box (excluding ink pixels
+    when available) so dark page borders or uneven lighting do not leave
+    visible rectangular patches when erasing text.
+    """
+    H, W = bgr.shape[:2]
+    rx0, ry0 = max(0, x0 - pad), max(0, y0 - pad)
+    rx1, ry1 = min(W - 1, x1 + pad), min(H - 1, y1 + pad)
+
+    mask = np.ones((ry1 - ry0 + 1, rx1 - rx0 + 1), dtype=bool)
+    ix0, iy0 = max(0, x0 - rx0), max(0, y0 - ry0)
+    ix1, iy1 = min(mask.shape[1] - 1, x1 - rx0), min(mask.shape[0] - 1, y1 - ry0)
+    mask[iy0:iy1 + 1, ix0:ix1 + 1] = False
+
+    if ink is not None:
+        local_ink = ink[ry0:ry1 + 1, rx0:rx1 + 1]
+        clean_mask = mask & (~local_ink)
+        if clean_mask.any():
+            mask = clean_mask
+
+    if not mask.any():
+        return fallback_bg
+
+    ring_pixels = bgr[ry0:ry1 + 1, rx0:rx1 + 1][mask]
+    return np.median(ring_pixels, axis=0).astype(np.uint8)
 
 
 # ---------------------------------------------------------------- annotations
@@ -190,25 +265,44 @@ def _union_box(boxes):
     )
 
 
-def _cluster_word_boxes_into_lines(boxes, gap_frac: float = 0.5):
-    """Group word boxes into text-line boxes by y-centre proximity."""
+def _cluster_word_boxes_into_lines(boxes, gap_frac: float = 0.5,
+                                   max_x_gap_frac: float = 3.0):
+    """Group word boxes into text-line segments by y-centre proximity.
+
+    Words on the same horizontal row separated by a wide horizontal gutter
+    (> `max_x_gap_frac * med_h`) are kept as separate segments so multi-column
+    forms (e.g., FUNSD tables) do not erase vertical ruling lines.
+    """
     if not boxes:
         return []
     heights = [b[3] - b[1] + 1 for b in boxes]
-    med_h = int(np.median(heights)) if heights else 10
+    med_h = max(4, int(np.median(heights))) if heights else 10
     gap_tol = max(2, int(gap_frac * med_h))
+    x_tol = max(4, int(max_x_gap_frac * med_h))
 
     items = sorted(boxes, key=lambda b: ((b[1] + b[3]) / 2, b[0]))
-    lines, cur = [], [items[0]]
+    rows, cur = [], [items[0]]
     for b in items[1:]:
-        cy_prev = (cur[-1][1] + cur[-1][3]) / 2
+        cy_prev = sum((x[1] + x[3]) / 2 for x in cur) / len(cur)
         cy = (b[1] + b[3]) / 2
         if abs(cy - cy_prev) <= gap_tol:
             cur.append(b)
         else:
-            lines.append(_union_box(cur))
+            rows.append(cur)
             cur = [b]
-    lines.append(_union_box(cur))
+    rows.append(cur)
+
+    lines = []
+    for row in rows:
+        row = sorted(row, key=lambda b: b[0])
+        seg = [row[0]]
+        for b in row[1:]:
+            if b[0] - seg[-1][2] <= x_tol:
+                seg.append(b)
+            else:
+                lines.append(_union_box(seg))
+                seg = [b]
+        lines.append(_union_box(seg))
     return lines
 
 
@@ -218,12 +312,15 @@ def load_annotations(img_path: Path, dataset: str) -> dict | None:
     Blocks are semantic grouping regions; lines are individual text lines.
     Both lists are sorted top-to-bottom.
     """
+    ds = dataset.upper()
     blocks, lines = [], []
-    source_path: Path | None = None
 
-    if dataset.upper() == "SROIE":
-        # SROIE uses .txt files for boxes: x1,y1,x2,y2,x3,y3,x4,y4,text
-        # Checked BEFORE _find_json so SROIE does not exit early on missing .json!
+    def _sort(lst):
+        return sorted(lst, key=lambda b: (b[1], b[0]))
+
+    # SROIE uses .txt box files (x1,y1,x2,y2,x3,y3,x4,y4,text), not .json.
+    # Handle it before _find_json so it is actually reachable.
+    if ds == "SROIE":
         txt_cands = [
             img_path.parent.parent / "box" / f"{img_path.stem}.txt",
             img_path.parent.parent / "boxes" / f"{img_path.stem}.txt",
@@ -232,73 +329,70 @@ def load_annotations(img_path: Path, dataset: str) -> dict | None:
         txt_path = next((p for p in txt_cands if p.exists()), None)
         if txt_path is None:
             return None
-        source_path = txt_path
-        raw_boxes = []
-        with open(txt_path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                parts = line.strip().split(",")
-                if len(parts) >= 9:
-                    try:
-                        coords = list(map(int, parts[:8]))
-                        xs, ys = coords[0::2], coords[1::2]
-                        raw_boxes.append((min(xs), min(ys), max(xs), max(ys)))
-                    except ValueError:
-                        continue
-        # Keep individual field boxes for block_displacement, and cluster
-        # horizontally co-linear boxes into visual text rows for line_compression
-        # (consistent with FUNSD handling).
-        blocks = list(raw_boxes)
-        lines = _cluster_word_boxes_into_lines(raw_boxes)
-    else:
-        json_path = _find_json(img_path, dataset)
-        if json_path is None:
-            return None
-        source_path = json_path
         try:
-            with open(json_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, json.JSONDecodeError):
+            with open(txt_path, "r", encoding="utf-8-sig", errors="ignore") as f:
+                for line in f:
+                    parts = line.strip().split(",")
+                    if len(parts) >= 9:
+                        try:
+                            coords = list(map(int, parts[:8]))
+                            xs, ys = coords[0::2], coords[1::2]
+                            box = (min(xs), min(ys), max(xs), max(ys))
+                            lines.append(box)
+                        except ValueError:
+                            continue
+        except OSError:
             return None
+        if not lines:
+            return None
+        return {"blocks": [], "lines": _sort(lines),
+                "json_path": str(txt_path)}
 
-        if dataset.upper() == "CORD":
-            # CORD image annotation: {"valid_line": [{"words": [...], "group_id": ...}, ...]}
-            groups: dict = {}
-            for vl in data.get("valid_line", []):
-                word_boxes = []
-                for w in vl.get("words", []):
-                    q = w.get("quad")
-                    if q:
-                        word_boxes.append(_quad_to_box(q))
-                if not word_boxes:
-                    continue
-                line_box = _union_box(word_boxes)
-                lines.append(line_box)
-                gid = vl.get("group_id", vl.get("sub_group_id", 0))
-                groups.setdefault(gid, []).append(line_box)
-            for boxes in groups.values():
-                blocks.append(_union_box(boxes))
+    json_path = _find_json(img_path, dataset)
+    if json_path is None:
+        return None
+    try:
+        with open(json_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
 
-        elif dataset.upper() == "FUNSD":
-            # FUNSD: {"form": [{"box": [x0,y0,x1,y1], "words": [{"box": [...]}, ...]}, ...]}
+    if ds == "CORD":
+        # CORD image annotation: {"valid_line": [{"words": [...], "group_id": ...}, ...]}
+        groups: dict = {}
+        for vl in data.get("valid_line", []):
             word_boxes = []
-            for form in data.get("form", []):
-                box = form.get("box")
-                if isinstance(box, list) and len(box) == 4:
-                    blocks.append(tuple(int(v) for v in box))
-                for w in form.get("words", []):
-                    wb = w.get("box")
-                    if isinstance(wb, list) and len(wb) == 4:
-                        word_boxes.append(tuple(int(v) for v in wb))
-            lines = _cluster_word_boxes_into_lines(word_boxes)
+            for w in vl.get("words", []):
+                q = w.get("quad")
+                if q:
+                    word_boxes.append(_quad_to_box(q))
+            if not word_boxes:
+                continue
+            line_box = _union_box(word_boxes)
+            lines.append(line_box)
+            gid = vl.get("group_id", vl.get("sub_group_id", 0))
+            groups.setdefault(gid, []).append(line_box)
+        for boxes in groups.values():
+            blocks.append(_union_box(boxes))
+
+    elif ds == "FUNSD":
+        # FUNSD: {"form": [{"box": [x0,y0,x1,y1], "words": [{"box": [...]}, ...]}, ...]}
+        word_boxes = []
+        for form in data.get("form", []):
+            box = form.get("box")
+            if isinstance(box, list) and len(box) == 4:
+                blocks.append(tuple(int(v) for v in box))
+            for w in form.get("words", []):
+                wb = w.get("box")
+                if isinstance(wb, list) and len(wb) == 4:
+                    word_boxes.append(tuple(int(v) for v in wb))
+        lines = _cluster_word_boxes_into_lines(word_boxes)
 
     if not blocks and not lines:
         return None
 
-    def _sort(lst):
-        return sorted(lst, key=lambda b: (b[1], b[0]))
-
     return {"blocks": _sort(blocks), "lines": _sort(lines),
-            "json_path": str(source_path)}
+            "json_path": str(json_path)}
 
 
 # ---------------------------------------------------------------- heuristics
@@ -395,6 +489,7 @@ def perturb_block_displacement(bgr, strength, rng, bg,
     """Shift one region horizontally by up to strength*W, choosing the
     direction with room and clamping to the available space."""
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    ink = otsu_ink(gray) > 0
     H, W = gray.shape
 
     if regions is None:
@@ -442,7 +537,8 @@ def perturb_block_displacement(bgr, strength, rng, bg,
 
         out = bgr.copy()
         patch = bgr[y0:y1 + 1, x0:x1 + 1].copy()
-        out[y0:y1 + 1, x0:x1 + 1] = bg
+        local_bg = estimate_local_bg(bgr, x0, y0, x1, y1, bg, ink=ink)
+        out[y0:y1 + 1, x0:x1 + 1] = local_bg
         _paste_clipped(out, patch, y0, x0 + dx)
 
         if np.array_equal(out, bgr):
@@ -464,9 +560,48 @@ def perturb_block_displacement(bgr, strength, rng, bg,
 
 
 # ---------------------------------------------------------------- perturb 2
+def _group_lines_into_rows(lines):
+    """Group horizontally aligned line segments into visual rows.
+
+    Returns (rows, med_h) where each row is (row_y0, row_y1, [segments]).
+    Keeping individual segments per row ensures multi-column tables/receipts
+    shift in lockstep without erasing vertical ruling lines or gutters.
+    """
+    ordered = sorted(lines, key=lambda b: (b[1], b[0] if b[0] is not None else 0))
+    med_h = max(4.0, float(np.median([b[3] - b[1] + 1 for b in ordered])))
+    rows = []
+    for seg in ordered:
+        x0, y0, x1, y1 = seg
+        # In heuristic mode (x0 is None), each detected band is already a row.
+        if x0 is not None and rows:
+            ry0, ry1, segs = rows[-1]
+            cy = 0.5 * (y0 + y1)
+            rcy = 0.5 * (ry0 + ry1)
+            overlap = min(ry1, y1) - max(ry0, y0)
+            min_h = min(ry1 - ry0 + 1, y1 - y0 + 1)
+            if abs(cy - rcy) <= 0.5 * med_h or overlap >= 0.4 * min_h:
+                rows[-1] = (min(ry0, y0), max(ry1, y1), segs + [seg])
+                continue
+        rows.append((y0, y1, [seg]))
+    return rows, med_h
+
+
 def perturb_line_compression(bgr, strength, bg, margin=1,
-                             lines=None, source="heuristic"):
-    """Compress every inter-line gap by `strength`.
+                             lines=None, source="heuristic",
+                             max_gap_mult: float = 1.8,
+                             max_disp_mult: float = 2.0):
+    """Compress inter-line gaps locally within each paragraph by `strength`.
+
+    Layout-adaptive normalization (fixes CORD vs FUNSD/SROIE discrepancy):
+    1. Groups same-row segments into visual rows so multi-column text moves
+       together without erasing table borders.
+    2. Splits rows into local paragraphs whenever a vertical gap exceeds
+       `max_gap_mult * med_h`, so large blank section margins do not cause
+       unbounded cumulative page drift.
+    3. Centers compression around each paragraph's vertical midpoint (halving
+       max pixel displacement) and caps per-line displacement at
+       `max(1.0, strength * max_disp_mult * med_h)` so visual degradation
+       stays comparable across dense receipts and tall multi-section forms.
 
     `lines` is a list of (x0, y0, x1, y1) boxes, sorted top-to-bottom.
     When x0/x1 are None (heuristic mode), the horizontal ink extent is used.
@@ -483,61 +618,118 @@ def perturb_line_compression(bgr, strength, bg, margin=1,
         return None, {"reason": "too_few_lines", "n_lines": len(lines),
                       "region_source": source}
 
-    lines = sorted(lines, key=lambda b: (b[1], b[0]))
+    rows, med_h = _group_lines_into_rows(lines)
+    if len(rows) < 2:
+        return None, {"reason": "too_few_lines", "n_lines": len(lines),
+                      "n_rows": len(rows), "region_source": source}
 
-    # Build bands (a, b, xa, xb) and crops.
-    bands, crops = [], []
-    for (x0, y0, x1, y1) in lines:
-        a = max(0, y0 - margin)
-        b = min(H - 1, y1 + margin)
-        if x0 is None:
-            cols = np.where(ink[a:b + 1].any(axis=0))[0]
-            if cols.size:
-                xa = max(0, int(cols.min()) - margin)
-                xb = min(W - 1, int(cols.max()) + margin)
+    # Split visual rows into local paragraphs at large section gaps.
+    def _build_paragraphs(mult: float):
+        paras = [[0]]
+        for i in range(1, len(rows)):
+            gap = max(0, rows[i][0] - rows[i - 1][1] - 1)
+            if gap <= mult * med_h:
+                paras[-1].append(i)
             else:
-                xa, xb = 0, W - 1
+                paras.append([i])
+        return paras
+
+    paragraphs = _build_paragraphs(max_gap_mult)
+    if not any(len(p) >= 2 for p in paragraphs):
+        paragraphs = _build_paragraphs(3.5)
+    if not any(len(p) >= 2 for p in paragraphs):
+        paragraphs = [list(range(len(rows)))]
+
+    # Compute centered, capped vertical shift per visual row.
+    # Positive shift moves a row UP (smaller y); negative moves it DOWN.
+    max_disp_cap = max(1.0, strength * max_disp_mult * med_h)
+    row_shifts = [0] * len(rows)
+    best_para = None
+    best_para_total = 0.0
+
+    for p in paragraphs:
+        if len(p) < 2:
+            continue
+        raw = [0.0]
+        for k in range(1, len(p)):
+            i_prev, i_cur = p[k - 1], p[k]
+            gap = max(0, rows[i_cur][0] - rows[i_prev][1] - 1)
+            eff_gap = min(float(gap), max_gap_mult * med_h)
+            raw.append(raw[-1] + eff_gap * strength)
+        total = raw[-1]
+        if total > best_para_total:
+            best_para_total = total
+            best_para = p
+        if total < 0.25:
+            continue
+        half = 0.5 * total
+        scale = min(1.0, max_disp_cap / half) if half > 0 else 1.0
+        for k, row_idx in enumerate(p):
+            row_shifts[row_idx] = int(round((raw[k] - half) * scale))
+
+    # Guarantee >=1 px shift if at least one positive inter-line gap exists.
+    max_abs_shift = max((abs(s) for s in row_shifts), default=0)
+    if max_abs_shift == 0:
+        if best_para is not None and best_para_total > 0.0:
+            row_shifts[best_para[-1]] = 1
+            max_abs_shift = 1
         else:
-            xa = max(0, x0 - margin)
-            xb = min(W - 1, x1 + margin)
-        bands.append((a, b, xa, xb))
-        crops.append(bgr[a:b + 1, xa:xb + 1].copy())
+            return None, {"reason": "no_effective_shift",
+                          "n_lines": len(lines),
+                          "n_rows": len(rows),
+                          "raw_shift_f": round(best_para_total, 3),
+                          "region_source": source}
 
-    # Gaps from *unexpanded* line positions.
-    ys = [(y0, y1) for (_, y0, _, y1) in lines]
-    deltas_f = [0.0]
-    for i in range(1, len(ys)):
-        gap = max(0, ys[i][0] - ys[i - 1][1] - 1)
-        deltas_f.append(deltas_f[-1] + gap * strength)
+    # Build crops only for rows that actually move, preserving stationary rows.
+    moving = []
+    for row_idx, (_ry0, _ry1, segs) in enumerate(rows):
+        d = row_shifts[row_idx]
+        if d == 0:
+            continue
+        for (x0, y0, x1, y1) in segs:
+            a = max(0, y0 - margin)
+            b = min(H - 1, y1 + margin)
+            if x0 is None:
+                cols = np.where(ink[a:b + 1].any(axis=0))[0]
+                if cols.size:
+                    xa = max(0, int(cols.min()) - margin)
+                    xb = min(W - 1, int(cols.max()) + margin)
+                else:
+                    xa, xb = 0, W - 1
+            else:
+                xa = max(0, x0 - margin)
+                xb = min(W - 1, x1 + margin)
+            crop = bgr[a:b + 1, xa:xb + 1].copy()
+            local_bg = estimate_local_bg(bgr, xa, a, xb, b, bg, ink=ink)
+            moving.append((a, b, xa, xb, crop, local_bg, d))
 
-    if deltas_f[-1] < 0.5:
+    if not moving:
         return None, {"reason": "no_effective_shift",
                       "n_lines": len(lines),
-                      "raw_shift_f": round(deltas_f[-1], 3),
+                      "n_rows": len(rows),
                       "region_source": source}
 
-    # Round once, then force a >=1 px total shift if we were just under.
-    deltas = [int(round(d)) for d in deltas_f]
-    if deltas[-1] == 0:
-        deltas = [int(np.ceil(d)) for d in deltas_f]
-
-    # Erase all bands, then paste them shifted up with a per-band clamp.
     out = bgr.copy()
-    for (a, b, xa, xb) in bands:
-        out[a:b + 1, xa:xb + 1] = bg
+    for (a, b, xa, xb, _crop, local_bg, _d) in moving:
+        out[a:b + 1, xa:xb + 1] = local_bg
 
-    for (a, _b, xa, _xb), crop, d in zip(bands, crops, deltas):
-        na = max(0, a - d)
+    for (a, b, xa, _xb, crop, _local_bg, d) in moving:
+        h = b - a + 1
+        na = max(0, min(H - h, a - d))
         _paste_clipped(out, crop, na, xa)
 
     if np.array_equal(out, bgr):
         return None, {"reason": "pixel_identical",
-                      "total_shift_px": int(deltas[-1]),
+                      "max_shift_px": int(max_abs_shift),
                       "region_source": source}
 
     return out, {
         "n_lines": len(lines),
-        "total_shift_px": int(deltas[-1]),
+        "n_rows": len(rows),
+        "n_paragraphs": len(paragraphs),
+        "med_line_h": round(med_h, 1),
+        "total_shift_px": int(max_abs_shift),
+        "max_shift_px": int(max_abs_shift),
         "strength": float(strength),
         "region_source": source,
     }
@@ -567,8 +759,8 @@ def compute_fsim_gpu(gray_a: np.ndarray, gray_b: np.ndarray) -> float:
     """Compute unified FSIM (falls back to piq.fsim only if unified_metrics unavailable)."""
     if _HAS_UNIFIED_METRICS:
         return float(_unified_fsim(gray_a, gray_b))
-    if torch is None or _piq_fsim is None:
-        raise RuntimeError("Neither unified_metrics nor piq is available for FSIM")
+    if torch is None or fsim is None:
+        raise ImportError("Neither unified_metrics nor torch+piq is installed; skipping FSIM")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # piq expects shape (B, C, H, W) and data_range=1.0
@@ -579,7 +771,7 @@ def compute_fsim_gpu(gray_a: np.ndarray, gray_b: np.ndarray) -> float:
     b = b.to(device)
 
     with torch.no_grad():
-        score = _piq_fsim(a, b, data_range=1.0, chromatic=False)
+        score = fsim(a, b, data_range=1.0, chromatic=False)
 
     return score.item()
 
@@ -612,7 +804,11 @@ def main():
     args = ap.parse_args()
 
     fsim_set = _parse_strengths(args.fsim_strengths)
-    if not fsim_set:
+    if fsim_set and not _HAS_UNIFIED_METRICS and (torch is None or fsim is None):
+        print("[warn] neither unified_metrics nor piq is installed: FSIM will be skipped. "
+              "PSNR/SSIM are still computed for every row.")
+        fsim_set = set()
+    elif not fsim_set:
         print("[info] --fsim-strengths is empty: FSIM will be skipped. "
               "PSNR/SSIM are still computed for every row.")
 

@@ -17,11 +17,11 @@
 - **`S2-Visual-Perturbation/run_s2_perturbations.py` & `README_perturbation.md`**
   - Updated startup log output and documentation to reflect unified 8-bit `data_range=255` PSNR/SSIM and signed normalized Scharr FSIM.
 
-### 2. Fixed SROIE Dead-Code Annotation Loader & Orphan-File Write Bug (`S1-Layout_Perturbation/`)
+### 2. Upgraded to S1 Layout v2 (Paragraph-Normalized) & Fixed Orphan-File Bug (`S1-Layout_Perturbation/`)
 - **`S1-Layout_Perturbation/make_perturbations.py`**
-  - **SROIE annotations (`load_annotations`):** Checked `dataset.upper() == "SROIE"` (`box/*.txt` / `boxes/*.txt`) **before** `_find_json()`, fixing the unreachable dead code that previously caused clean SROIE to always fall back to heuristics. Stores individual field boxes in `blocks` for `block_displacement` and clusters co-linear boxes into text rows via `_cluster_word_boxes_into_lines()` for `line_compression` (consistent with FUNSD).
+  - **Synced latest v2 S1 layout script:** Includes SROIE `box/*.txt` loading prior to `_find_json()`, local background estimation (`estimate_local_bg`) with dark-border guard, multi-column gutter-preserving line clustering (`_cluster_word_boxes_into_lines`), visual row grouping (`_group_lines_into_rows`), and paragraph-local midpoint-centered capped line compression (`perturb_line_compression`, fixing the CORD vs. FUNSD/SROIE cumulative page-drift discrepancy).
   - **Orphan skipped files:** Moved the `np.array_equal(gray, out_gray)` skip check **before** `cv2.imwrite()` so skipped unmodified images are never left on disk.
-  - **Unified metrics:** Wired PSNR, SSIM, and FSIM to repo-wide `unified_metrics.py` (with graceful `skimage`/`piq` fallback if run standalone).
+  - **Unified metrics & optional PyTorch:** Wired PSNR, SSIM, and FSIM to repo-wide `unified_metrics.py` (making `torch`/`piq` optional on CPU-only setups, with graceful fallback if run standalone).
 
 ### 3. Unified Image-Similarity Pipeline Across All Channels (`unified_metrics.py`, `S3-Glyph_Perturbation/`, `recompute_all_metrics.py`)
 - **`unified_metrics.py` *(new)***: Single source of truth imported across S1, S2, S3 (and S4–S7):
@@ -29,7 +29,7 @@
   - **SSIM:** 8-bit `data_range = 255`, isotropic `cv2.INTER_AREA` downsampling only when $H \times W > 400{,}000$.
   - **FSIM:** Zhang et al. (2011) log-Gabor phase congruency + signed normalized Scharr (`CV_64F / 16.0`), isotropic `cv2.INTER_AREA` downsampling only when $H \times W > 250{,}000$.
 - **`S3-Glyph_Perturbation/perturbation.py`**: Wired `compute_psnr`, `compute_ssim`, and `compute_fsim` to delegate to `unified_metrics.py` (replacing the non-standard 3-scale DoG/Sobel FSIM approximation whenever `unified_metrics` and OpenCV are available).
-- **`recompute_all_metrics.py` *(new)***: Batch CLI to recompute unified 8-bit PSNR, SSIM, and FSIM (with per-group **mean ± SD** and **`pixel_identical`** pass-through flagging) from either a `--manifest` CSV or `--clean-dir` / `--perturbed-dir` folders.
+- **`recompute_all_metrics.py` *(new)***: Batch CLI to recompute unified 8-bit PSNR, SSIM, and FSIM (with per-group **mean ± SD** and **`pixel_identical`** pass-through flagging) from either a `--manifest` CSV or `--clean-dir` / `--perturbed-dir` folders, with `_normalize_stem()` supporting S3/S5/S6/S7 `test_<id>_perturbed.png` filenames.
 
 ---
 
