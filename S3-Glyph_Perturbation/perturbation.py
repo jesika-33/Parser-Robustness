@@ -1256,8 +1256,25 @@ def compose_ink_layer(erased_roi, glyph_alpha_2d, ink_profile, local_grain_bgr):
 # ===========================================================================
 # 4. Image Similarity Metrics (PSNR, SSIM, FSIM) & Debug Visualizations
 # ===========================================================================
+_REPO_ROOT_S3 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT_S3 not in sys.path:
+    sys.path.insert(0, _REPO_ROOT_S3)
+try:
+    from unified_metrics import (
+        compute_psnr as _unified_compute_psnr,
+        compute_ssim as _unified_compute_ssim,
+        compute_fsim as _unified_compute_fsim,
+    )
+    _HAS_UNIFIED_METRICS_S3 = True
+except Exception:
+    _HAS_UNIFIED_METRICS_S3 = False
+
+
 def compute_psnr(clean_img, pert_img):
-    """Computes Peak Signal-to-Noise Ratio (dB) between clean and perturbed images."""
+    """Computes Peak Signal-to-Noise Ratio (dB, 8-bit MAX_I=255) between clean and perturbed images."""
+    if _HAS_UNIFIED_METRICS_S3 and HAS_CV2:
+        val = _unified_compute_psnr(clean_img, pert_img)
+        return 100.0 if not math.isfinite(val) else float(val)
     diff = clean_img.astype(np.float64) - pert_img.astype(np.float64)
     mse = float(np.mean(diff ** 2))
     if mse <= 1e-10:
@@ -1266,7 +1283,11 @@ def compute_psnr(clean_img, pert_img):
 
 
 def compute_ssim(clean_img, pert_img):
-    """Computes Gaussian-windowed Structural Similarity Index (SSIM) between clean and perturbed images."""
+    """Computes 8-bit Structural Similarity Index (SSIM, data_range=255) via unified_metrics."""
+    if _HAS_UNIFIED_METRICS_S3 and HAS_CV2:
+        val = _unified_compute_ssim(clean_img, pert_img)
+        if math.isfinite(val):
+            return float(val)
     x = cv2.cvtColor(clean_img, cv2.COLOR_BGR2GRAY).astype(np.float32) if clean_img.ndim == 3 else clean_img.astype(np.float32)
     y = cv2.cvtColor(pert_img, cv2.COLOR_BGR2GRAY).astype(np.float32) if pert_img.ndim == 3 else pert_img.astype(np.float32)
 
@@ -1292,9 +1313,15 @@ def compute_ssim(clean_img, pert_img):
 
 def compute_fsim(clean_img, pert_img):
     """
-    Computes Feature Similarity Index (FSIM, Zhang et al. 2011) combining multi-scale local
-    phase congruency / quadrature band-pass energy and gradient magnitude similarity.
+    Computes Feature Similarity Index (FSIM, Zhang et al. 2011) via unified_metrics
+    (log-Gabor phase congruency + signed normalized Scharr, capped at 250k px).
+    Falls back to the standalone DoG/Sobel approximation only when unified_metrics
+    or OpenCV/SciPy are unavailable.
     """
+    if _HAS_UNIFIED_METRICS_S3 and HAS_CV2 and min(clean_img.shape[:2]) >= 8:
+        val = _unified_compute_fsim(clean_img, pert_img)
+        if math.isfinite(val):
+            return float(val)
     x = cv2.cvtColor(clean_img, cv2.COLOR_BGR2GRAY).astype(np.float32) if clean_img.ndim == 3 else clean_img.astype(np.float32)
     y = cv2.cvtColor(pert_img, cv2.COLOR_BGR2GRAY).astype(np.float32) if pert_img.ndim == 3 else pert_img.astype(np.float32)
 

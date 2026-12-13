@@ -5,10 +5,11 @@ receipts take minutes per pair; 5,964 pairs cannot finish under one hour.
 PSNR is cheap → always full resolution.
 
 Policy (README_perturbation.md):
-  - PSNR: full resolution (image-similarity-measures; skimage fallback)
-  - SSIM: full res if pixels <= SSIM_MAX_PIXELS, else isotropic downsample
-  - FSIM: fast_fsim (validated port of image-similarity-measures FSIM);
-    inputs capped to FSIM_MAX_PIXELS; NaN + warning on failure
+  - PSNR: full resolution, standard 8-bit dynamic range (MAX_I = 255.0)
+  - SSIM: standard 8-bit dynamic range (data_range = 255); full res if
+    pixels <= SSIM_MAX_PIXELS, else isotropic downsample (cv2.INTER_AREA)
+  - FSIM: fast_fsim (Zhang et al. 2011 log-Gabor PC + signed normalized Scharr);
+    inputs capped to FSIM_MAX_PIXELS (cv2.INTER_AREA); NaN + warning on failure
 """
 
 from __future__ import annotations
@@ -92,21 +93,43 @@ def to_rgb_u8(img: np.ndarray) -> np.ndarray:
     raise ValueError(f"Unsupported shape {img.shape}")
 
 
+def _ssim_opencv_u8(a_rgb: np.ndarray, b_rgb: np.ndarray) -> float:
+    """Pure OpenCV/NumPy 8-bit Gaussian-windowed SSIM fallback (data_range=255)."""
+    c1 = (0.01 * 255.0) ** 2
+    c2 = (0.03 * 255.0) ** 2
+    vals = []
+    for ch in range(a_rgb.shape[2]):
+        x = a_rgb[:, :, ch].astype(np.float32)
+        y = b_rgb[:, :, ch].astype(np.float32)
+        mu_x = cv2.GaussianBlur(x, (11, 11), 1.5)
+        mu_y = cv2.GaussianBlur(y, (11, 11), 1.5)
+        mu_x2 = mu_x * mu_x
+        mu_y2 = mu_y * mu_y
+        mu_xy = mu_x * mu_y
+        sigma_x2 = np.maximum(0.0, cv2.GaussianBlur(x * x, (11, 11), 1.5) - mu_x2)
+        sigma_y2 = np.maximum(0.0, cv2.GaussianBlur(y * y, (11, 11), 1.5) - mu_y2)
+        sigma_xy = cv2.GaussianBlur(x * y, (11, 11), 1.5) - mu_xy
+        num = (2.0 * mu_xy + c1) * (2.0 * sigma_xy + c2)
+        den = (mu_x2 + mu_y2 + c1) * (sigma_x2 + sigma_y2 + c2)
+        vals.append(float(np.mean(num / np.maximum(den, 1e-8))))
+    return float(np.mean(vals))
+
+
 def compute_psnr(clean: np.ndarray, pert: np.ndarray) -> float:
+    """Compute full-resolution 8-bit PSNR (MAX_I = 255.0)."""
     a = to_rgb_u8(clean)
     b = to_rgb_u8(pert)
     if a.shape != b.shape:
         return float("nan")
-    # Fast MSE in float32 (ISM psnr casts both to float32 anyway)
-    d = a.astype(np.float32) - b.astype(np.float32)
+    d = a.astype(np.float64) - b.astype(np.float64)
     mse = float(np.mean(d * d))
-    if mse == 0:
+    if mse == 0.0:
         return float("inf")
-    # Match ISM default max_p=4095
-    return float(20.0 * np.log10(4095.0 / np.sqrt(mse)))
+    return float(20.0 * np.log10(255.0 / np.sqrt(mse)))
 
 
 def compute_ssim(clean: np.ndarray, pert: np.ndarray) -> float:
+    """Compute 8-bit SSIM (data_range=255) with isotropic pixel cap."""
     try:
         a = to_rgb_u8(clean)
         b = to_rgb_u8(pert)
@@ -117,13 +140,16 @@ def compute_ssim(clean: np.ndarray, pert: np.ndarray) -> float:
             b = downsample_to_cap(b, SSIM_MAX_PIXELS)
             if a.shape != b.shape:
                 b = cv2.resize(b, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_AREA)
-        if _ISM_OK:
+        min_side = min(a.shape[0], a.shape[1])
+        if _sk_ssim is not None and min_side >= 3:
+            win_size = min(7, min_side if min_side % 2 == 1 else min_side - 1)
+            return float(_sk_ssim(a, b, win_size=win_size, channel_axis=2, data_range=255))
+        if _ISM_OK and min_side >= 11:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                return float(_ism_ssim(a, b))
-        if _sk_ssim is not None:
-            return float(_sk_ssim(a, b, channel_axis=2, data_range=255))
-        return float("nan")
+                # Explicitly pass max_p=255 (ISM defaults to 12-bit max_p=4095!)
+                return float(_ism_ssim(a, b, max_p=255))
+        return _ssim_opencv_u8(a, b)
     except Exception:
         return float("nan")
 

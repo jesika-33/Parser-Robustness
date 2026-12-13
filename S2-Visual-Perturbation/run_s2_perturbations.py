@@ -526,11 +526,8 @@ def main() -> int:
     args = ap.parse_args()
 
     print("=== S2 visual perturbation run ===", flush=True)
-    if not ism_available():
-        print(f"WARNING: image-similarity-measures unavailable ({ism_error()}); PSNR/SSIM fallback to skimage", flush=True)
-    else:
-        print("image-similarity-measures: available (PSNR/SSIM)", flush=True)
-    print("FSIM: fast_fsim (port of ISM FSIM; resolution-capped — see README)", flush=True)
+    print("PSNR/SSIM: unified 8-bit dynamic range (MAX_I=255, data_range=255)", flush=True)
+    print("FSIM: fast_fsim (Zhang et al. 2011 log-Gabor PC + signed normalized Scharr; capped at 250k px)", flush=True)
 
     # count inputs
     counts = {ds: len(list_images(ds)) for ds in DATASETS}

@@ -41,14 +41,32 @@ import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-import torch
-from piq import fsim
-
 
 import cv2
 import numpy as np
 from skimage.metrics import peak_signal_noise_ratio as psnr_fn
 from skimage.metrics import structural_similarity as ssim_fn
+
+try:
+    import torch
+    from piq import fsim as _piq_fsim
+except Exception:  # pragma: no cover
+    torch = None
+    _piq_fsim = None
+
+# Prefer repo-wide unified 8-bit metrics (PSNR/SSIM data_range=255 + signed-Scharr FSIM)
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+try:
+    from unified_metrics import (
+        compute_fsim as _unified_fsim,
+        compute_psnr as _unified_psnr,
+        compute_ssim as _unified_ssim,
+    )
+    _HAS_UNIFIED_METRICS = True
+except Exception:  # pragma: no cover
+    _HAS_UNIFIED_METRICS = False
 
 # ---------------------------------------------------------------- config
 PERTURBATIONS = {
@@ -200,74 +218,78 @@ def load_annotations(img_path: Path, dataset: str) -> dict | None:
     Blocks are semantic grouping regions; lines are individual text lines.
     Both lists are sorted top-to-bottom.
     """
-    json_path = _find_json(img_path, dataset)
-    if json_path is None:
-        return None
-    try:
-        with open(json_path, "r") as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError):
-        return None
-
     blocks, lines = [], []
+    source_path: Path | None = None
 
-    if dataset.upper() == "CORD":
-        # CORD image annotation: {"valid_line": [{"words": [...], "group_id": ...}, ...]}
-        groups: dict = {}
-        for vl in data.get("valid_line", []):
-            word_boxes = []
-            for w in vl.get("words", []):
-                q = w.get("quad")
-                if q:
-                    word_boxes.append(_quad_to_box(q))
-            if not word_boxes:
-                continue
-            line_box = _union_box(word_boxes)
-            lines.append(line_box)
-            gid = vl.get("group_id", vl.get("sub_group_id", 0))
-            groups.setdefault(gid, []).append(line_box)
-        for boxes in groups.values():
-            blocks.append(_union_box(boxes))
-
-    elif dataset.upper() == "FUNSD":
-        # FUNSD: {"form": [{"box": [x0,y0,x1,y1], "words": [{"box": [...]}, ...]}, ...]}
-        word_boxes = []
-        for form in data.get("form", []):
-            box = form.get("box")
-            if isinstance(box, list) and len(box) == 4:
-                blocks.append(tuple(int(v) for v in box))
-            for w in form.get("words", []):
-                wb = w.get("box")
-                if isinstance(wb, list) and len(wb) == 4:
-                    word_boxes.append(tuple(int(v) for v in wb))
-        lines = _cluster_word_boxes_into_lines(word_boxes)
-
-    elif dataset.upper() == "SROIE":
+    if dataset.upper() == "SROIE":
         # SROIE uses .txt files for boxes: x1,y1,x2,y2,x3,y3,x4,y4,text
-        # Look for a 'box' or 'boxes' directory next to the images
+        # Checked BEFORE _find_json so SROIE does not exit early on missing .json!
         txt_cands = [
             img_path.parent.parent / "box" / f"{img_path.stem}.txt",
             img_path.parent.parent / "boxes" / f"{img_path.stem}.txt",
             img_path.parent / f"{img_path.stem}.txt",
         ]
         txt_path = next((p for p in txt_cands if p.exists()), None)
+        if txt_path is None:
+            return None
+        source_path = txt_path
+        raw_boxes = []
+        with open(txt_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.strip().split(",")
+                if len(parts) >= 9:
+                    try:
+                        coords = list(map(int, parts[:8]))
+                        xs, ys = coords[0::2], coords[1::2]
+                        raw_boxes.append((min(xs), min(ys), max(xs), max(ys)))
+                    except ValueError:
+                        continue
+        # Keep individual field boxes for block_displacement, and cluster
+        # horizontally co-linear boxes into visual text rows for line_compression
+        # (consistent with FUNSD handling).
+        blocks = list(raw_boxes)
+        lines = _cluster_word_boxes_into_lines(raw_boxes)
+    else:
+        json_path = _find_json(img_path, dataset)
+        if json_path is None:
+            return None
+        source_path = json_path
+        try:
+            with open(json_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return None
 
-        if txt_path:
-            with open(txt_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    parts = line.strip().split(",")
-                    if len(parts) >= 9:
-                        try:
-                            coords = list(map(int, parts[:8]))
-                            xs, ys = coords[0::2], coords[1::2]
-                            box = (min(xs), min(ys), max(xs), max(ys))
-                            lines.append(box)
-                        except ValueError:
-                            continue
-            lines = sorted(lines, key=lambda b: (b[1], b[0]))
-            # SROIE doesn't have explicit "blocks" (like paragraphs).
-            # Treat the entire receipt as one block.
-            blocks = []
+        if dataset.upper() == "CORD":
+            # CORD image annotation: {"valid_line": [{"words": [...], "group_id": ...}, ...]}
+            groups: dict = {}
+            for vl in data.get("valid_line", []):
+                word_boxes = []
+                for w in vl.get("words", []):
+                    q = w.get("quad")
+                    if q:
+                        word_boxes.append(_quad_to_box(q))
+                if not word_boxes:
+                    continue
+                line_box = _union_box(word_boxes)
+                lines.append(line_box)
+                gid = vl.get("group_id", vl.get("sub_group_id", 0))
+                groups.setdefault(gid, []).append(line_box)
+            for boxes in groups.values():
+                blocks.append(_union_box(boxes))
+
+        elif dataset.upper() == "FUNSD":
+            # FUNSD: {"form": [{"box": [x0,y0,x1,y1], "words": [{"box": [...]}, ...]}, ...]}
+            word_boxes = []
+            for form in data.get("form", []):
+                box = form.get("box")
+                if isinstance(box, list) and len(box) == 4:
+                    blocks.append(tuple(int(v) for v in box))
+                for w in form.get("words", []):
+                    wb = w.get("box")
+                    if isinstance(wb, list) and len(wb) == 4:
+                        word_boxes.append(tuple(int(v) for v in wb))
+            lines = _cluster_word_boxes_into_lines(word_boxes)
 
     if not blocks and not lines:
         return None
@@ -276,7 +298,7 @@ def load_annotations(img_path: Path, dataset: str) -> dict | None:
         return sorted(lst, key=lambda b: (b[1], b[0]))
 
     return {"blocks": _sort(blocks), "lines": _sort(lines),
-            "json_path": str(json_path)}
+            "json_path": str(source_path)}
 
 
 # ---------------------------------------------------------------- heuristics
@@ -542,19 +564,23 @@ def write_csv(path: Path, rows: list[dict], fieldnames: list[str]) -> None:
 
 
 def compute_fsim_gpu(gray_a: np.ndarray, gray_b: np.ndarray) -> float:
-    """FSIM using piq, with automatic GPU acceleration if available."""
+    """Compute unified FSIM (falls back to piq.fsim only if unified_metrics unavailable)."""
+    if _HAS_UNIFIED_METRICS:
+        return float(_unified_fsim(gray_a, gray_b))
+    if torch is None or _piq_fsim is None:
+        raise RuntimeError("Neither unified_metrics nor piq is available for FSIM")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
+
     # piq expects shape (B, C, H, W) and data_range=1.0
     a = torch.from_numpy(gray_a).float().unsqueeze(0).unsqueeze(0) / 255.0
     b = torch.from_numpy(gray_b).float().unsqueeze(0).unsqueeze(0) / 255.0
-    
+
     a = a.to(device)
     b = b.to(device)
-    
+
     with torch.no_grad():
-        score = fsim(a, b, data_range=1.0, chromatic=False)
-    
+        score = _piq_fsim(a, b, data_range=1.0, chromatic=False)
+
     return score.item()
 
 
@@ -694,11 +720,6 @@ def main():
                     counts[(pert, meta.get("reason", "unknown"))] += 1
                     continue
 
-                out_dir = args.out / args.dataset / pert / tag
-                out_dir.mkdir(parents=True, exist_ok=True)
-                out_path = out_dir / f"{image_id}.png"
-                cv2.imwrite(str(out_path), out)
-
                 out_gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
                 if np.array_equal(gray, out_gray):
                     skipped.append({
@@ -710,14 +731,23 @@ def main():
                     counts[(pert, "identical_post_write")] += 1
                     continue
 
-                p = psnr_fn(gray, out_gray, data_range=255)
-                s = ssim_fn(gray, out_gray, data_range=255)
+                out_dir = args.out / args.dataset / pert / tag
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / f"{image_id}.png"
+                cv2.imwrite(str(out_path), out)
+
+                if _HAS_UNIFIED_METRICS:
+                    p = _unified_psnr(clean, out)
+                    s = _unified_ssim(clean, out)
+                else:
+                    p = psnr_fn(gray, out_gray, data_range=255)
+                    s = ssim_fn(gray, out_gray, data_range=255)
 
                 f_val = ""
                 if tag in fsim_set:
                     t0 = time.perf_counter()
                     try:
-                        f_val = f"{compute_fsim_gpu(gray, out_gray):.6f}"
+                        f_val = f"{compute_fsim_gpu(clean if _HAS_UNIFIED_METRICS else gray, out if _HAS_UNIFIED_METRICS else out_gray):.6f}"
                     except Exception as e:
                         print(f"\n[warn] FSIM failed for "
                               f"{image_id} {pert} {tag}: {e}")

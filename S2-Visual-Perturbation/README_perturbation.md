@@ -99,9 +99,9 @@ Also exported: `PERTURBATION_GRID`, `PERTURBATION_TYPES`, `LEVELS`.
 
 ## Metrics notes
 
-- **PSNR:** full resolution; `image-similarity-measures` (`max_p=4095` default), skimage fallback.
-- **SSIM:** full resolution if `H*W ≤ 400_000`, else isotropic downsample (`cv2.INTER_AREA`) — large receipts would otherwise take minutes/pair.
-- **FSIM:** algorithm port in `fast_fsim.py` matching `image-similarity-measures.quality_metrics.fsim` (phasepack PC: `nscale=4, minWaveLength=6, mult=2, sigmaOnf=0.5978`, T1=0.85, T2=160) with filter-bank caching + clean-image PC cache; inputs capped to `250_000` pixels. Stock library FSIM on ~34 MP images is ~minutes/pair and cannot finish 5,964 pairs in the one-hour CPU budget.
+- **PSNR:** full resolution; standard 8-bit dynamic range (`MAX_I = 255.0`), unified with S1 and S3 (fixed from the previous `image-similarity-measures` 12-bit `max_p=4095` default, which inflated PSNR by `+24.11 dB`).
+- **SSIM:** standard 8-bit `data_range=255` (`skimage.metrics.structural_similarity`, or ISM with explicit `max_p=255`); full resolution if `H*W ≤ 400_000`, else isotropic downsample (`cv2.INTER_AREA`).
+- **FSIM:** Zhang et al. (2011) log-Gabor phase congruency (`nscale=4, minWaveLength=6, mult=2, sigmaOnf=0.5978`, T1=0.85, T2=160) with signed normalized Scharr gradient magnitude (`CV_64F / 16.0`), filter-bank caching, and clean-image PC cache (`fast_fsim.py`); inputs capped to `250_000` pixels (`cv2.INTER_AREA`).
 - FSIM failure → `NaN` + warning (does not abort).
 
 ## Sanity checks (run automatically)

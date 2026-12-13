@@ -17,7 +17,28 @@ import numpy as np
 import cv2
 from scipy.fftpack import ifftshift
 
-from phasepack.tools import lowpassfilter
+try:
+    from phasepack.tools import lowpassfilter as _phasepack_lowpassfilter
+except Exception:  # pragma: no cover
+    _phasepack_lowpassfilter = None
+
+
+def _lowpassfilter(size: tuple[int, int], cutoff: float, n: int) -> np.ndarray:
+    """Butterworth radial low-pass filter matching phasepack.tools.lowpassfilter."""
+    if _phasepack_lowpassfilter is not None:
+        return _phasepack_lowpassfilter(size, cutoff, n)
+    rows, cols = size
+    if cols % 2:
+        xrange = np.arange(-(cols - 1) / 2.0, ((cols - 1) / 2.0) + 1) / float(cols - 1)
+    else:
+        xrange = np.arange(-cols / 2.0, cols / 2.0) / float(cols)
+    if rows % 2:
+        yrange = np.arange(-(rows - 1) / 2.0, ((rows - 1) / 2.0) + 1) / float(rows - 1)
+    else:
+        yrange = np.arange(-rows / 2.0, rows / 2.0) / float(rows)
+    x, y = np.meshgrid(xrange, yrange)
+    radius = np.sqrt(x * x + y * y)
+    return ifftshift(1.0 / (1.0 + (radius / cutoff) ** (2.0 * n)))
 
 try:
     from pyfftw.interfaces.scipy_fftpack import fft2 as _fft2, ifft2 as _ifft2
@@ -66,7 +87,7 @@ def _build_filters(rows: int, cols: int) -> tuple:
     sintheta = np.sin(theta)
     costheta = np.cos(theta)
 
-    lp = lowpassfilter((rows, cols), 0.45, 15)
+    lp = _lowpassfilter((rows, cols), 0.45, 15)
     logGaborDenom = 2.0 * np.log(SIGMA_ONF) ** 2.0
     logGabor = []
     for ss in range(NSCALE):
@@ -156,9 +177,16 @@ def phasecong_pc_sum(img: np.ndarray) -> np.ndarray:
 
 
 def _scharr_gm(gray_f64: np.ndarray) -> np.ndarray:
-    u8 = np.clip(gray_f64, 0, 255).astype(np.uint8)
-    sx = cv2.Scharr(u8, cv2.CV_16U, 1, 0).astype(np.float64)
-    sy = cv2.Scharr(u8, cv2.CV_16U, 0, 1).astype(np.float64)
+    """Signed normalized Scharr gradient magnitude matching Zhang et al. (2011).
+
+    Note: Uses signed CV_64F divided by 16.0 (matching the original MATLAB
+    FeatureSIM.m kernel [3 0 -3; 10 0 -10; 3 0 -3] / 16 with T2=160),
+    fixing the unsigned CV_16U negative-gradient clipping bug inherited from
+    image-similarity-measures.
+    """
+    g = np.clip(gray_f64, 0.0, 255.0).astype(np.float64)
+    sx = cv2.Scharr(g, cv2.CV_64F, 1, 0) / 16.0
+    sy = cv2.Scharr(g, cv2.CV_64F, 0, 1) / 16.0
     return np.sqrt(sx * sx + sy * sy)
 
 
