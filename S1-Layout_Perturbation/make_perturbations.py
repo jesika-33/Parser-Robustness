@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """
-S1 Layout Perturbations (v2 — layout-adaptive / paragraph-normalized)
-for parser-robustness benchmarking.
+Uniform layout perturbations for parser-robustness benchmarking.
 
 Perturbations (relative strengths, identical for every dataset):
   block_displacement : shift one text region by up to k * page_width
-  line_compression   : compress inter-line gaps locally within each paragraph
+  line_compression   : shrink every inter-line gap to (1 - k) * original gap
 
 Region / line source (--regions auto|annotations|heuristics):
-  annotations : CORD valid_line/group_id, FUNSD form/word boxes, SROIE box/*.txt
+  annotations : CORD valid_line/group_id, FUNSD form/word boxes
   heuristics  : Otsu ink mask + morphology + row projection
-  auto        : annotations if found, else heuristics
+  auto        : annotations if the JSON is found, else heuristics
 
 Design notes
 ------------
@@ -42,10 +41,7 @@ import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-try:
-    import torch
-except ImportError:
-    torch = None
+import torch
 try:
     from piq import fsim
 except ImportError:
@@ -53,20 +49,6 @@ except ImportError:
 
 import cv2
 import numpy as np
-
-# Prefer repo-wide unified 8-bit metrics (PSNR/SSIM data_range=255 + signed-Scharr FSIM)
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-try:
-    from unified_metrics import (
-        compute_fsim as _unified_fsim,
-        compute_psnr as _unified_psnr,
-        compute_ssim as _unified_ssim,
-    )
-    _HAS_UNIFIED_METRICS = True
-except Exception:  # pragma: no cover
-    _HAS_UNIFIED_METRICS = False
 try:
     from skimage.metrics import peak_signal_noise_ratio as psnr_fn
     from skimage.metrics import structural_similarity as ssim_fn
@@ -756,23 +738,21 @@ def write_csv(path: Path, rows: list[dict], fieldnames: list[str]) -> None:
 
 
 def compute_fsim_gpu(gray_a: np.ndarray, gray_b: np.ndarray) -> float:
-    """Compute unified FSIM (falls back to piq.fsim only if unified_metrics unavailable)."""
-    if _HAS_UNIFIED_METRICS:
-        return float(_unified_fsim(gray_a, gray_b))
-    if torch is None or fsim is None:
-        raise ImportError("Neither unified_metrics nor torch+piq is installed; skipping FSIM")
+    """FSIM using piq, with automatic GPU acceleration if available."""
+    if fsim is None:
+        raise ImportError("piq is not installed; skipping FSIM")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
+    
     # piq expects shape (B, C, H, W) and data_range=1.0
     a = torch.from_numpy(gray_a).float().unsqueeze(0).unsqueeze(0) / 255.0
     b = torch.from_numpy(gray_b).float().unsqueeze(0).unsqueeze(0) / 255.0
-
+    
     a = a.to(device)
     b = b.to(device)
-
+    
     with torch.no_grad():
         score = fsim(a, b, data_range=1.0, chromatic=False)
-
+    
     return score.item()
 
 
@@ -804,8 +784,8 @@ def main():
     args = ap.parse_args()
 
     fsim_set = _parse_strengths(args.fsim_strengths)
-    if fsim_set and not _HAS_UNIFIED_METRICS and (torch is None or fsim is None):
-        print("[warn] neither unified_metrics nor piq is installed: FSIM will be skipped. "
+    if fsim_set and fsim is None:
+        print("[warn] piq is not installed: FSIM will be skipped. "
               "PSNR/SSIM are still computed for every row.")
         fsim_set = set()
     elif not fsim_set:
@@ -916,6 +896,11 @@ def main():
                     counts[(pert, meta.get("reason", "unknown"))] += 1
                     continue
 
+                out_dir = args.out / args.dataset / pert / tag
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_path = out_dir / f"{image_id}.png"
+                cv2.imwrite(str(out_path), out)
+
                 out_gray = cv2.cvtColor(out, cv2.COLOR_BGR2GRAY)
                 if np.array_equal(gray, out_gray):
                     skipped.append({
@@ -927,23 +912,14 @@ def main():
                     counts[(pert, "identical_post_write")] += 1
                     continue
 
-                out_dir = args.out / args.dataset / pert / tag
-                out_dir.mkdir(parents=True, exist_ok=True)
-                out_path = out_dir / f"{image_id}.png"
-                cv2.imwrite(str(out_path), out)
-
-                if _HAS_UNIFIED_METRICS:
-                    p = _unified_psnr(clean, out)
-                    s = _unified_ssim(clean, out)
-                else:
-                    p = psnr_fn(gray, out_gray, data_range=255)
-                    s = ssim_fn(gray, out_gray, data_range=255)
+                p = psnr_fn(gray, out_gray, data_range=255)
+                s = ssim_fn(gray, out_gray, data_range=255)
 
                 f_val = ""
                 if tag in fsim_set:
                     t0 = time.perf_counter()
                     try:
-                        f_val = f"{compute_fsim_gpu(clean if _HAS_UNIFIED_METRICS else gray, out if _HAS_UNIFIED_METRICS else out_gray):.6f}"
+                        f_val = f"{compute_fsim_gpu(gray, out_gray):.6f}"
                     except Exception as e:
                         print(f"\n[warn] FSIM failed for "
                               f"{image_id} {pert} {tag}: {e}")
