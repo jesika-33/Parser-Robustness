@@ -7,7 +7,7 @@ A reproducible benchmark for measuring how visually subtle, image-space layout p
 The pipeline is split into two independent command-line stages:
 
 1. **`make_perturbations.py`** applies image-space layout perturbations (`block_displacement` and `line_compression`), computes image-similarity metrics (`PSNR`, `SSIM`, and optionally `FSIM`), and writes `manifest.csv`, `skipped.csv`, and `summary.csv`.
-2. **`eval_tesseract_reading_v3.py`** reads `manifest.csv`, runs Tesseract OCR on each clean/perturbed pair, and computes transcription metrics (`CER`, `WER`, order-insensitive `BoW F1`) alongside reading-order metrics (`RO-ED`, `Kendall's τ`, `LCS ratio`, line `coverage`, and survivorship-bias-free common-subset deltas).
+2. **`../evaluation/eval_tesseract_reading_v3.py`** reads `manifest.csv`, runs Tesseract OCR on each clean/perturbed pair, and computes transcription metrics (`CER`, `WER`, order-insensitive `BoW F1`) alongside reading-order metrics (`RO-ED`, `Kendall's τ`, `LCS ratio`, line `coverage`, and survivorship-bias-free common-subset deltas).
 
 The two stages are decoupled: you can regenerate perturbations without rerunning OCR, or re-evaluate an existing manifest under different Tesseract settings (`--psm`, `--oem`) or grouping ablations (`--no-group-entities`).
 
@@ -137,7 +137,7 @@ python make_perturbations.py \
 Before running a large OCR evaluation, you can inspect how raw annotations are grouped into visual reading-order lines without invoking Tesseract:
 
 ```bash
-python eval_tesseract_reading_v3.py \
+python ../evaluation/eval_tesseract_reading_v3.py \
     --manifest out/FUNSD/manifest.csv \
     --tessdata /usr/share/tesseract-ocr/5/tessdata_best \
     --validate-grouping 20 \
@@ -150,7 +150,7 @@ This writes a human-readable comparison of raw blocks vs. grouped visual lines (
 ### 3. Evaluate OCR & Reading Order with Tesseract
 
 ```bash
-python eval_tesseract_reading_v3.py \
+python ../evaluation/eval_tesseract_reading_v3.py \
     --manifest out/CORD/manifest.csv \
     --tessdata /usr/share/tesseract-ocr/5/tessdata_best \
     --psm 3 \
